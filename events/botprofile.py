@@ -123,6 +123,11 @@ class Profile(commands.Cog):
         self.type_loop.cancel()
         self.bio_loop.cancel()
 
+    def get_status(self) -> discord.Status:
+        """Status chosen via /botprofile status (falls back to online)."""
+        cog = self.bot.get_cog("BotProfile")
+        return cog.get_status() if cog else discord.Status.online
+
     async def update_presence(self, reason="update"):
         try:
             if self.bot.user is None:
@@ -151,7 +156,7 @@ class Profile(commands.Cog):
                 activity_kwargs["url"] = STREAMING_URL
 
             await self.bot.change_presence(
-                status=discord.Status.online,
+                status=self.get_status(),
                 activity=discord.Activity(**activity_kwargs),
             )
 
@@ -212,7 +217,9 @@ class Profile(commands.Cog):
         await self.update_presence("type-interval")
 
     
-    @tasks.loop(minutes=15)
+    # Checks every minute; update_bio() skips the API call unless the text changed,
+    # so the phrase switches exactly on the 15-min boundary / time-of-day change.
+    @tasks.loop(minutes=1)
     async def bio_loop(self):
         await self.update_bio()
 
