@@ -55,13 +55,13 @@ BIO_PHRASES = {
 }
 
 # Discord rule: tags උපරිම 5ක්, හැම tag එකක්ම අකුරු 20ට අඩු විය යුතුයි
-BASE_TAGS = ["ᴏɴʟɪɴᴇ.ʟᴋ", "ꜱʟᴍᴛᴀ", "ᴅɪꜱᴄᴏʀᴅ ʙᴏᴛ"]
+BASE_TAGS = ["online.lk", "discord bot", "sri lanka"]
 
 TIME_TAGS = {
-    "morning": ["ᴍᴏʀɴɪɴɢ ᴠɪʙᴇꜱ", "ꜰʀᴇꜱʜ ꜱᴛᴀʀᴛ", "ᴄᴀʟᴍ"],
-    "afternoon": ["ᴀꜰᴛᴇʀɴᴏᴏɴ ꜰʟᴏᴡ", "ꜰᴏᴄᴜꜱ", "ɢᴏᴏᴅ ᴠɪʙᴇꜱ"],
-    "evening": ["ɢᴏʟᴅᴇɴ ʜᴏᴜʀ", "ᴄʜɪʟʟ", "ʀᴇʟᴀx"],
-    "night": ["ʟᴀᴛᴇ ɴɪɢʜᴛ", "ᴄᴏᴢʏ", "ᴘᴇᴀᴄᴇꜰᴜʟ"],
+    "morning": ["morning vibes", "fresh start", "calm"],
+    "afternoon": ["afternoon flow", "focus", "good vibes"],
+    "evening": ["golden hour", "chill", "relax"],
+    "night": ["late night", "cozy", "peaceful"],
 }
 
 
@@ -205,13 +205,14 @@ class Profile(commands.Cog):
 
     async def update_bio(self):
         try:
+            tags = get_current_tags()
             bio_text = "\n".join(
                 [
                     "𝗧𝗵𝗲 𝗢𝗳𝗳𝗶𝗰𝗶𝗮𝗹 𝗢𝗻𝗹𝗶𝗻𝗲.𝗹𝗸 𝗗𝗶𝘀𝗰𝗼𝗿𝗱 𝗕𝗢𝗧.",
                     get_current_phrase(),
+                    " • ".join(f"#{t.replace(' ', '')}" for t in tags),
                 ]
             )
-            tags = get_current_tags()
 
             if bio_text == self.last_bio_text and tags == self.last_tags:
                 return
