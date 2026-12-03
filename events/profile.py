@@ -2,6 +2,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 from discord.http import Route
 
@@ -54,16 +55,6 @@ BIO_PHRASES = {
     ],
 }
 
-# Discord rule: tags උපරිම 5ක්, හැම tag එකක්ම අකුරු 20ට අඩු විය යුතුයි
-BASE_TAGS = ["online.lk", "discord bot", "sri lanka"]
-
-TIME_TAGS = {
-    "morning": ["morning vibes", "fresh start", "calm"],
-    "afternoon": ["afternoon flow", "focus", "good vibes"],
-    "evening": ["golden hour", "chill", "relax"],
-    "night": ["late night", "cozy", "peaceful"],
-}
-
 
 def get_colombo_hour() -> int:
     return datetime.now(TIME_ZONE).hour
@@ -87,27 +78,6 @@ def get_current_phrase() -> str:
 
     index = int(time.time() // BIO_INTERVAL_SECONDS) % len(phrases)
     return phrases[index]
-
-
-def get_current_tags() -> list:
-    hour = get_colombo_hour()
-
-    if 5 <= hour < 12:
-        period = "morning"
-    elif 12 <= hour < 17:
-        period = "afternoon"
-    elif 17 <= hour < 21:
-        period = "evening"
-    else:
-        period = "night"
-
-    time_tags = TIME_TAGS[period]
-    # 15 min interval එකට අනුව time tag දෙකක් මාරු වෙනවා
-    start = int(time.time() // BIO_INTERVAL_SECONDS) % len(time_tags)
-    rotating = [time_tags[start], time_tags[(start + 1) % len(time_tags)]]
-
-    tags = BASE_TAGS + rotating  # 3 + 2 = 5
-    return [t[:20] for t in tags][:5]
 
 
 def get_guild_stats(bot: commands.Bot):
@@ -141,7 +111,6 @@ class Profile(commands.Cog):
         self.state_index = 0
         self.type_index = 0
         self.last_bio_text = None
-        self.last_tags = None
         self.last_logged_state = None
         self.last_logged_type = None
 
@@ -205,26 +174,23 @@ class Profile(commands.Cog):
 
     async def update_bio(self):
         try:
-            tags = get_current_tags()
             bio_text = "\n".join(
                 [
                     "𝗧𝗵𝗲 𝗢𝗳𝗳𝗶𝗰𝗶𝗮𝗹 𝗢𝗻𝗹𝗶𝗻𝗲.𝗹𝗸 𝗗𝗶𝘀𝗰𝗼𝗿𝗱 𝗕𝗢𝗧.",
                     get_current_phrase(),
-                    " • ".join(f"#{t.replace(' ', '')}" for t in tags),
                 ]
             )
 
-            if bio_text == self.last_bio_text and tags == self.last_tags:
+            if bio_text == self.last_bio_text:
                 return
 
             await self.bot.http.request(
                 Route("PATCH", "/applications/@me"),
-                json={"description": bio_text, "tags": tags},
+                json={"description": bio_text},
             )
 
             self.last_bio_text = bio_text
-            self.last_tags = tags
-            print(f"✅ Bot bio & tags updated! Tags: {tags}")
+            print("✅ Bot bio updated successfully!")
 
         except Exception as error:
             print(f"❌ An error occurred while updating the bio: {error}")
@@ -258,5 +224,47 @@ class Profile(commands.Cog):
         await self.bot.wait_until_ready()
 
 
+class QuickCommands(commands.Cog):
+    """Profile eke 'Commands' tags 5 pennanna one slash commands."""
+
+    def __init__(self, bot):
+        self.bot = bot
+        self.synced = False
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        # Restart ekakata parak witharak sync wenawa
+        if self.synced:
+            return
+        try:
+            await self.bot.tree.sync()
+            self.synced = True
+            print("✅ Slash commands synced!")
+        except Exception as error:
+            print(f"❌ Slash sync error: {error}")
+
+    @app_commands.command(name="play", description="Play a song")
+    @app_commands.describe(query="Song name or link")
+    async def play(self, interaction: discord.Interaction, query: str):
+        await interaction.response.send_message(f"🎵 Playing: {query}")
+
+    @app_commands.command(name="skip", description="Skip the current song")
+    async def skip(self, interaction: discord.Interaction):
+        await interaction.response.send_message("⏭️ Skipped!")
+
+    @app_commands.command(name="stop", description="Stop the music")
+    async def stop(self, interaction: discord.Interaction):
+        await interaction.response.send_message("⏹️ Stopped!")
+
+    @app_commands.command(name="leave", description="Leave the voice channel")
+    async def leave(self, interaction: discord.Interaction):
+        await interaction.response.send_message("👋 Left the voice channel!")
+
+    @app_commands.command(name="join", description="Join your voice channel")
+    async def join(self, interaction: discord.Interaction):
+        await interaction.response.send_message("✅ Joined the voice channel!")
+
+
 async def setup(bot):
     await bot.add_cog(Profile(bot))
+    await bot.add_cog(QuickCommands(bot))
