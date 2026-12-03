@@ -54,6 +54,16 @@ BIO_PHRASES = {
     ],
 }
 
+# Discord rule: tags උපරිම 5ක්, හැම tag එකක්ම අකුරු 20ට අඩු විය යුතුයි
+BASE_TAGS = ["ᴏɴʟɪɴᴇ.ʟᴋ", "ꜱʟᴍᴛᴀ", "ᴅɪꜱᴄᴏʀᴅ ʙᴏᴛ"]
+
+TIME_TAGS = {
+    "morning": ["ᴍᴏʀɴɪɴɢ ᴠɪʙᴇꜱ", "ꜰʀᴇꜱʜ ꜱᴛᴀʀᴛ", "ᴄᴀʟᴍ"],
+    "afternoon": ["ᴀꜰᴛᴇʀɴᴏᴏɴ ꜰʟᴏᴡ", "ꜰᴏᴄᴜꜱ", "ɢᴏᴏᴅ ᴠɪʙᴇꜱ"],
+    "evening": ["ɢᴏʟᴅᴇɴ ʜᴏᴜʀ", "ᴄʜɪʟʟ", "ʀᴇʟᴀx"],
+    "night": ["ʟᴀᴛᴇ ɴɪɢʜᴛ", "ᴄᴏᴢʏ", "ᴘᴇᴀᴄᴇꜰᴜʟ"],
+}
+
 
 def get_colombo_hour() -> int:
     return datetime.now(TIME_ZONE).hour
@@ -77,6 +87,27 @@ def get_current_phrase() -> str:
 
     index = int(time.time() // BIO_INTERVAL_SECONDS) % len(phrases)
     return phrases[index]
+
+
+def get_current_tags() -> list:
+    hour = get_colombo_hour()
+
+    if 5 <= hour < 12:
+        period = "morning"
+    elif 12 <= hour < 17:
+        period = "afternoon"
+    elif 17 <= hour < 21:
+        period = "evening"
+    else:
+        period = "night"
+
+    time_tags = TIME_TAGS[period]
+    # 15 min interval එකට අනුව time tag දෙකක් මාරු වෙනවා
+    start = int(time.time() // BIO_INTERVAL_SECONDS) % len(time_tags)
+    rotating = [time_tags[start], time_tags[(start + 1) % len(time_tags)]]
+
+    tags = BASE_TAGS + rotating  # 3 + 2 = 5
+    return [t[:20] for t in tags][:5]
 
 
 def get_guild_stats(bot: commands.Bot):
@@ -110,6 +141,7 @@ class Profile(commands.Cog):
         self.state_index = 0
         self.type_index = 0
         self.last_bio_text = None
+        self.last_tags = None
         self.last_logged_state = None
         self.last_logged_type = None
 
@@ -179,17 +211,19 @@ class Profile(commands.Cog):
                     get_current_phrase(),
                 ]
             )
+            tags = get_current_tags()
 
-            if bio_text == self.last_bio_text:
+            if bio_text == self.last_bio_text and tags == self.last_tags:
                 return
 
             await self.bot.http.request(
                 Route("PATCH", "/applications/@me"),
-                json={"description": bio_text},
+                json={"description": bio_text, "tags": tags},
             )
 
             self.last_bio_text = bio_text
-            print("✅ Bot bio updated successfully!")
+            self.last_tags = tags
+            print(f"✅ Bot bio & tags updated! Tags: {tags}")
 
         except Exception as error:
             print(f"❌ An error occurred while updating the bio: {error}")
