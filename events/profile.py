@@ -2,7 +2,6 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import discord
-from discord import app_commands
 from discord.ext import commands, tasks
 from discord.http import Route
 
@@ -10,7 +9,7 @@ try:
     from zoneinfo import ZoneInfo
     TIME_ZONE = ZoneInfo("Asia/Colombo")
 except Exception:
-    # tzdata නැති Windows වලට fallback (ශ්‍රී ලංකාව UTC+5:30)
+    
     TIME_ZONE = timezone(timedelta(hours=5, minutes=30))
 
 BIO_INTERVAL_SECONDS = 15 * 60
@@ -195,7 +194,7 @@ class Profile(commands.Cog):
         except Exception as error:
             print(f"❌ An error occurred while updating the bio: {error}")
 
-    # හැම තත්පර 20කට වරක් state එක මාරු වෙනවා
+    
     @tasks.loop(seconds=20)
     async def state_loop(self):
         if self.state_loop.current_loop == 0:
@@ -204,7 +203,7 @@ class Profile(commands.Cog):
         self.state_index = (self.state_index + 1) % 4
         await self.update_presence("state-interval")
 
-    # හැම මිනිත්තු 2කට වරක් activity type එක මාරු වෙනවා
+    
     @tasks.loop(minutes=2)
     async def type_loop(self):
         if self.type_loop.current_loop == 0:
@@ -212,7 +211,7 @@ class Profile(commands.Cog):
         self.type_index = (self.type_index + 1) % len(ACTIVITY_TYPES)
         await self.update_presence("type-interval")
 
-    # හැම මිනිත්තු 15කට වරක් bio එක update වෙනවා
+    
     @tasks.loop(minutes=15)
     async def bio_loop(self):
         await self.update_bio()
@@ -224,47 +223,5 @@ class Profile(commands.Cog):
         await self.bot.wait_until_ready()
 
 
-class QuickCommands(commands.Cog):
-    """Profile eke 'Commands' tags 5 pennanna one slash commands."""
-
-    def __init__(self, bot):
-        self.bot = bot
-        self.synced = False
-
-    @commands.Cog.listener()
-    async def on_ready(self):
-        # Restart ekakata parak witharak sync wenawa
-        if self.synced:
-            return
-        try:
-            await self.bot.tree.sync()
-            self.synced = True
-            print("✅ Slash commands synced!")
-        except Exception as error:
-            print(f"❌ Slash sync error: {error}")
-
-    @app_commands.command(name="play", description="Play a song")
-    @app_commands.describe(query="Song name or link")
-    async def play(self, interaction: discord.Interaction, query: str):
-        await interaction.response.send_message(f"🎵 Playing: {query}")
-
-    @app_commands.command(name="skip", description="Skip the current song")
-    async def skip(self, interaction: discord.Interaction):
-        await interaction.response.send_message("⏭️ Skipped!")
-
-    @app_commands.command(name="stop", description="Stop the music")
-    async def stop(self, interaction: discord.Interaction):
-        await interaction.response.send_message("⏹️ Stopped!")
-
-    @app_commands.command(name="leave", description="Leave the voice channel")
-    async def leave(self, interaction: discord.Interaction):
-        await interaction.response.send_message("👋 Left the voice channel!")
-
-    @app_commands.command(name="join", description="Join your voice channel")
-    async def join(self, interaction: discord.Interaction):
-        await interaction.response.send_message("✅ Joined the voice channel!")
-
-
 async def setup(bot):
     await bot.add_cog(Profile(bot))
-    await bot.add_cog(QuickCommands(bot))
