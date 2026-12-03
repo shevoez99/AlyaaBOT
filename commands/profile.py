@@ -1,569 +1,398 @@
 """
-Advanced Profile System (discord.py 2.x)
+profile.py - Edit the BOT'S OWN profile from Discord (discord.py 2.x cog)
 
-Features
-  • Pretty profile embed (status, activity, level bar, rank, rep, badges, socials)
-  • Button + Modal based editor  (/profile edit  or the ✏️ button on your profile)
-  • Theme colour picker, privacy toggle, birthday, socials, banner, custom title
-  • XP / Levels from chatting (60s cooldown) + level-up messages
-  • Reputation system (+1 rep, 12h cooldown)
-  • Auto badges + custom badges given by admins
-  • Leaderboard (XP / Rep / Messages)
-  • Safe JSON storage (atomic writes + autosave)
+Owner-only slash commands (group: /botprofile)
+  show                       current name / avatar / banner / status / rotation
+  name <new>                 change bot username        (Discord limit: 2 changes/hour)
+  avatar [image] [url]       change bot avatar          (upload a file OR give a link)
+  banner [image] [url]       change bot banner          (needs a recent discord.py, see note)
+  status <online|idle|dnd|invisible>
+  activity <type> <text> [stream_url]
+                             playing / watching / listening / competing / streaming / custom
+  rotate_add / rotate_remove / rotate_list / rotate_toggle
+                             rotating status messages with live placeholders:
+                             {servers} {users} {ping}
+  reset                      clear activity + rotation
+
+Everything is saved to bot_profile.json and restored when the bot restarts.
+
+Install:  pip install -U discord.py aiohttp
+Load:     await bot.load_extension("profile")   (inside setup_hook, then: await bot.tree.sync())
+
+NOTE: "About Me" / description can't be changed through the bot API.
+      Set it in the Developer Portal -> your app -> General Information.
+      Banner editing via API needs a recent discord.py; if you get an error, update it
+      or set the banner in the Developer Portal (Bot tab).
 """
 
-import asyncio
-import copy
+import itertools
 import json
 import os
-import random
-import re
-import time
-from datetime import datetime
 from typing import Optional
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-DATA_FILE = "profiles.json"
-XP_COOLDOWN = 60          # seconds between XP gains
-XP_RANGE = (15, 25)
-REP_COOLDOWN = 12 * 3600  # seconds
+CONFIG_PATH = "bot_profile.json"
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MIN_ROTATE_SECONDS = 60  # presence updates are rate limited, don't go lower
 
-THEMES = {
-    "Blurple": "#5865F2",
-    "Crimson": "#ED4245",
-    "Emerald": "#2ECC71",
-    "Sunset": "#FF7A18",
-    "Gold": "#F1C40F",
-    "Ocean": "#1ABC9C",
-    "Pink": "#FF69B4",
-    "Violet": "#9B59B6",
-    "Midnight": "#2C2F33",
+STATUSES = {
+    "online": discord.Status.online,
+    "idle": discord.Status.idle,
+    "dnd": discord.Status.dnd,
+    "invisible": discord.Status.invisible,
+}
+ACTIVITY_TYPES = ["playing", "watching", "listening", "competing", "streaming", "custom"]
+
+DEFAULT_CONFIG = {
+    "status": "online",
+    "activity": None,  # {"type": str, "name": str, "url": str|None}
+    "rotation": {"enabled": False, "interval": 120, "items": []},
 }
 
-STATUS = {
-    discord.Status.online: "🟢 Online",
-    discord.Status.idle: "🌙 Idle",
-    discord.Status.dnd: "⛔ Do Not Disturb",
-    discord.Status.offline: "⚫ Offline",
-}
 
-SOCIAL_URLS = {
-    "instagram": ("Instagram", "https://instagram.com/{}"),
-    "github": ("GitHub", "https://github.com/{}"),
-    "youtube": ("YouTube", "https://youtube.com/@{}"),
-    "tiktok": ("TikTok", "https://tiktok.com/@{}"),
-}
-
-DEFAULTS = {
-    "bio": None, "title": None, "age": None, "birthday": None,
-    "location": None, "hobby": None, "favorite_game": None,
-    "color": "#5865F2", "banner": None, "socials": {},
-    "private": False, "badges": [],
-    "xp": 0, "messages": 0, "rep": 0, "last_rep": 0.0,
-}
-CUSTOM_KEYS = ["bio", "title", "age", "birthday", "location", "hobby",
-               "favorite_game", "color", "banner", "socials", "private"]
-
-HANDLE_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,40}$")
-COLOR_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
+# ----------------------------------------------------------------------------
+# helpers
+# ----------------------------------------------------------------------------
+def load_config() -> dict:
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            merged = json.loads(json.dumps(DEFAULT_CONFIG))
+            merged.update(data)
+            return merged
+        except (json.JSONDecodeError, OSError):
+            pass
+    return json.loads(json.dumps(DEFAULT_CONFIG))
 
 
-# ───────────────────────── storage ─────────────────────────
-class Store:
-    def __init__(self, path: str = DATA_FILE):
-        self.path = path
-        self.data: dict = {}
-        self.dirty = False
-        if os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as f:
-                self.data = json.load(f)
-
-    def save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, indent=2, ensure_ascii=False)
-        os.replace(tmp, self.path)
-        self.dirty = False
-
-    def get(self, uid: int) -> dict:
-        p = self.data.setdefault(str(uid), {})
-        for k, v in DEFAULTS.items():
-            p.setdefault(k, copy.deepcopy(v))
-        return p
-
-    def update(self, uid: int, **fields):
-        self.get(uid).update(fields)
-        self.save()
-
-    def reset(self, uid: int):
-        p = self.get(uid)
-        for k in CUSTOM_KEYS:
-            p[k] = copy.deepcopy(DEFAULTS[k])
-        self.save()
+def save_config(cfg: dict):
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
 
 
-# ───────────────────────── helpers ─────────────────────────
-def xp_for_level(n: int) -> int:
-    return 5 * n * n + 50 * n + 100
+def make_activity(kind: str, name: str, url: Optional[str] = None) -> discord.BaseActivity:
+    if kind == "playing":
+        return discord.Game(name=name)
+    if kind == "streaming":
+        return discord.Streaming(name=name, url=url or "https://twitch.tv/discord")
+    if kind == "custom":
+        return discord.CustomActivity(name=name)
+    types = {
+        "watching": discord.ActivityType.watching,
+        "listening": discord.ActivityType.listening,
+        "competing": discord.ActivityType.competing,
+    }
+    return discord.Activity(type=types[kind], name=name)
 
 
-def level_info(total_xp: int):
-    lvl, xp = 0, total_xp
-    while xp >= xp_for_level(lvl):
-        xp -= xp_for_level(lvl)
-        lvl += 1
-    return lvl, xp, xp_for_level(lvl)
+def describe(act: Optional[dict]) -> str:
+    if not act:
+        return "none"
+    return f"{act['type'].capitalize()} **{act['name']}**"
 
 
-def bar(cur: int, need: int, size: int = 10) -> str:
-    filled = int(cur / need * size) if need else 0
-    return "▰" * filled + "▱" * (size - filled)
+async def owner_only(interaction: discord.Interaction) -> bool:
+    return await interaction.client.is_owner(interaction.user)
 
 
-def to_color(hex_str: Optional[str]) -> discord.Color:
-    try:
-        return discord.Color(int((hex_str or "#5865F2").lstrip("#"), 16))
-    except ValueError:
-        return discord.Color.blurple()
+async def fetch_image(attachment: Optional[discord.Attachment], url: Optional[str]) -> bytes:
+    """Return image bytes from an upload or a URL. Raises ValueError with a friendly message."""
+    if attachment:
+        if not (attachment.content_type or "").startswith("image/"):
+            raise ValueError("That file isn't an image.")
+        if attachment.size > MAX_IMAGE_BYTES:
+            raise ValueError("Image is too big (max 10 MB).")
+        return await attachment.read()
+    if url:
+        if not url.lower().startswith(("http://", "https://")):
+            raise ValueError("URL must start with http:// or https://")
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    raise ValueError(f"Couldn't download the image (HTTP {resp.status}).")
+                if not resp.headers.get("Content-Type", "").startswith("image/"):
+                    raise ValueError("That link isn't a direct image link.")
+                data = await resp.content.read(MAX_IMAGE_BYTES + 1)
+                if len(data) > MAX_IMAGE_BYTES:
+                    raise ValueError("Image is too big (max 10 MB).")
+                return data
+    raise ValueError("Give me an `image` upload or a `url`.")
 
 
-def fmt_time(seconds: float) -> str:
-    h, m = int(seconds // 3600), int(seconds % 3600 // 60)
-    return f"{h}h {m}m" if h else f"{m}m"
-
-
-def text_input(label, value=None, max_length=100, placeholder=None, paragraph=False):
-    return discord.ui.TextInput(
-        label=label,
-        default=str(value) if value is not None else None,
-        required=False,
-        max_length=max_length,
-        placeholder=placeholder,
-        style=discord.TextStyle.paragraph if paragraph else discord.TextStyle.short,
+# ----------------------------------------------------------------------------
+# cog
+# ----------------------------------------------------------------------------
+class BotProfile(commands.Cog):
+    botprofile = app_commands.Group(
+        name="botprofile",
+        description="Edit the bot's own profile (owner only)",
+        default_permissions=discord.Permissions(administrator=True),
     )
 
-
-# ───────────────────────── modals ─────────────────────────
-class InfoModal(discord.ui.Modal, title="✏️ Edit Info"):
-    def __init__(self, cog: "Profile", p: dict):
-        super().__init__()
-        self.cog = cog
-        self.bio = text_input("Bio", p["bio"], 200, "Tell us about yourself", True)
-        self.age = text_input("Age", p["age"], 3, "e.g. 18")
-        self.location = text_input("Location", p["location"], 50, "e.g. Negombo")
-        self.hobby = text_input("Hobby", p["hobby"], 50)
-        self.game = text_input("Favorite Game", p["favorite_game"], 50)
-        for item in (self.bio, self.age, self.location, self.hobby, self.game):
-            self.add_item(item)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        age = self.age.value.strip()
-        if age and (not age.isdigit() or not 5 <= int(age) <= 100):
-            return await interaction.response.send_message("❌ Age eka 5-100 athara number ekak wenna one.", ephemeral=True)
-        self.cog.store.update(
-            interaction.user.id,
-            bio=self.bio.value.strip() or None,
-            age=int(age) if age else None,
-            location=self.location.value.strip() or None,
-            hobby=self.hobby.value.strip() or None,
-            favorite_game=self.game.value.strip() or None,
-        )
-        await interaction.response.send_message("✅ Info update unaa!", ephemeral=True,
-                                                embed=self.cog.build_embed(interaction.user, interaction.user))
-
-
-class StyleModal(discord.ui.Modal, title="🎨 Edit Style"):
-    def __init__(self, cog: "Profile", p: dict):
-        super().__init__()
-        self.cog = cog
-        self.title_in = text_input("Custom Title", p["title"], 40, "e.g. Night Owl 🦉")
-        self.color = text_input("Embed Color (hex)", p["color"], 7, "#5865F2")
-        self.banner = text_input("Banner Image URL", p["banner"], 300, "https://...")
-        self.birthday = text_input("Birthday (DD-MM)", p["birthday"], 5, "e.g. 25-12")
-        for item in (self.title_in, self.color, self.banner, self.birthday):
-            self.add_item(item)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        color = self.color.value.strip()
-        banner = self.banner.value.strip()
-        bday = self.birthday.value.strip()
-
-        if color and not COLOR_RE.match(color):
-            return await interaction.response.send_message("❌ Color eka hex wenna one (e.g. `#ff0000`).", ephemeral=True)
-        if banner and not banner.startswith(("http://", "https://")):
-            return await interaction.response.send_message("❌ Banner eka valid URL ekak wenna one.", ephemeral=True)
-        if bday:
-            try:
-                datetime.strptime(f"{bday}-2000", "%d-%m-%Y")
-            except ValueError:
-                return await interaction.response.send_message("❌ Birthday eka `DD-MM` format eken denna (e.g. `25-12`).", ephemeral=True)
-
-        if color:
-            color = "#" + color.lstrip("#").lower()
-        self.cog.store.update(
-            interaction.user.id,
-            title=self.title_in.value.strip() or None,
-            color=color or DEFAULTS["color"],
-            banner=banner or None,
-            birthday=bday or None,
-        )
-        await interaction.response.send_message("✅ Style update unaa!", ephemeral=True,
-                                                embed=self.cog.build_embed(interaction.user, interaction.user))
-
-
-class SocialsModal(discord.ui.Modal, title="🔗 Edit Socials"):
-    def __init__(self, cog: "Profile", p: dict):
-        super().__init__()
-        self.cog = cog
-        s = p.get("socials", {})
-        self.inputs = {
-            "instagram": text_input("Instagram username", s.get("instagram"), 40),
-            "github": text_input("GitHub username", s.get("github"), 40),
-            "youtube": text_input("YouTube handle", s.get("youtube"), 40),
-            "tiktok": text_input("TikTok username", s.get("tiktok"), 40),
-            "website": text_input("Website (https://...)", s.get("website"), 100),
-        }
-        for item in self.inputs.values():
-            self.add_item(item)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        socials = {}
-        for key, field in self.inputs.items():
-            value = field.value.strip()
-            if not value:
-                continue
-            if key == "website":
-                if not value.startswith(("http://", "https://")):
-                    return await interaction.response.send_message("❌ Website eka `https://` walin patan ganna one.", ephemeral=True)
-            else:
-                value = value.lstrip("@")
-                if not HANDLE_RE.match(value):
-                    return await interaction.response.send_message(f"❌ `{key}` username eka invalid.", ephemeral=True)
-            socials[key] = value
-        self.cog.store.update(interaction.user.id, socials=socials)
-        await interaction.response.send_message("✅ Socials update unaa!", ephemeral=True,
-                                                embed=self.cog.build_embed(interaction.user, interaction.user))
-
-
-# ───────────────────────── views ─────────────────────────
-class ConfirmReset(discord.ui.View):
-    def __init__(self, cog: "Profile", user_id: int):
-        super().__init__(timeout=30)
-        self.cog, self.user_id = cog, user_id
-
-    @discord.ui.button(label="Yes, reset", style=discord.ButtonStyle.danger)
-    async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.cog.store.reset(self.user_id)
-        await interaction.response.edit_message(content="🔄 Profile eka reset una (XP, rep, badges ain une na).", view=None)
-
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(content="Cancelled.", view=None)
-
-
-class EditView(discord.ui.View):
-    def __init__(self, cog: "Profile", user_id: int):
-        super().__init__(timeout=300)
-        self.cog, self.user_id = cog, user_id
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message("Meka oyage panel eka na.", ephemeral=True)
-            return False
-        return True
-
-    @discord.ui.button(label="Info", emoji="📝", style=discord.ButtonStyle.primary, row=0)
-    async def info(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(InfoModal(self.cog, self.cog.store.get(self.user_id)))
-
-    @discord.ui.button(label="Style", emoji="🎨", style=discord.ButtonStyle.primary, row=0)
-    async def style(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(StyleModal(self.cog, self.cog.store.get(self.user_id)))
-
-    @discord.ui.button(label="Socials", emoji="🔗", style=discord.ButtonStyle.primary, row=0)
-    async def socials(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(SocialsModal(self.cog, self.cog.store.get(self.user_id)))
-
-    @discord.ui.button(label="Preview", emoji="👁️", style=discord.ButtonStyle.secondary, row=1)
-    async def preview(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_message(embed=self.cog.build_embed(interaction.user, interaction.user), ephemeral=True)
-
-    @discord.ui.button(label="Privacy", emoji="🔒", style=discord.ButtonStyle.secondary, row=1)
-    async def privacy(self, interaction: discord.Interaction, button: discord.ui.Button):
-        p = self.cog.store.get(self.user_id)
-        self.cog.store.update(self.user_id, private=not p["private"])
-        state = "ON 🔒 (age & birthday hide wenawa)" if not p["private"] else "OFF 🔓"
-        await interaction.response.send_message(f"Privacy mode: **{state}**", ephemeral=True)
-
-    @discord.ui.button(label="Reset", emoji="🗑️", style=discord.ButtonStyle.danger, row=1)
-    async def reset(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_message("Profile eka reset karanna hari da?",
-                                                view=ConfirmReset(self.cog, self.user_id), ephemeral=True)
-
-    @discord.ui.select(
-        placeholder="🎨 Theme color ekak select karanna",
-        options=[discord.SelectOption(label=n, value=h, description=h) for n, h in THEMES.items()],
-        row=2,
-    )
-    async def theme(self, interaction: discord.Interaction, select: discord.ui.Select):
-        self.cog.store.update(self.user_id, color=select.values[0])
-        await interaction.response.send_message("✅ Theme update unaa!", ephemeral=True,
-                                                embed=self.cog.build_embed(interaction.user, interaction.user))
-
-
-class ProfileView(discord.ui.View):
-    def __init__(self, cog: "Profile", target: discord.Member, viewer_id: int):
-        super().__init__(timeout=180)
-        self.cog, self.target, self.viewer_id = cog, target, viewer_id
-        if target.id == viewer_id:
-            self.remove_item(self.rep_btn)
-        else:
-            self.remove_item(self.edit_btn)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.viewer_id:
-            await interaction.response.send_message("Oyage profile ekata `/profile view` use karanna.", ephemeral=True)
-            return False
-        return True
-
-    @discord.ui.button(label="Edit Profile", emoji="✏️", style=discord.ButtonStyle.primary)
-    async def edit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_message("**Profile Editor** - mokakda edit karanna one?",
-                                                view=EditView(self.cog, interaction.user.id), ephemeral=True)
-
-    @discord.ui.button(label="Give Rep", emoji="👍", style=discord.ButtonStyle.success)
-    async def rep_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.cog.give_rep(interaction, self.target)
-
-
-# ───────────────────────── cog ─────────────────────────
-class Profile(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.store = Store()
-        self._xp_cd: dict[int, float] = {}
-
-    async def cog_load(self):
-        self.autosave.start()
+        self.cfg = load_config()
+        self._cycle = None
+        self._applied = False
 
     async def cog_unload(self):
-        self.autosave.cancel()
-        self.store.save()
+        self.rotator.cancel()
 
-    @tasks.loop(seconds=30)
-    async def autosave(self):
-        if self.store.dirty:
-            await asyncio.to_thread(self.store.save)
-
-    # ----- XP / messages -----
+    # ---- startup / restore -------------------------------------------------
     @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
-        if message.author.bot or not message.guild:
+    async def on_ready(self):
+        if self._applied:
             return
-        p = self.store.get(message.author.id)
-        p["messages"] += 1
-        self.store.dirty = True
+        self._applied = True
+        await self.apply_presence()
+        self.restart_rotation()
 
-        now = time.time()
-        if now - self._xp_cd.get(message.author.id, 0) < XP_COOLDOWN:
-            return
-        self._xp_cd[message.author.id] = now
+    async def apply_presence(self, activity: Optional[dict] = None):
+        act = activity or self.cfg["activity"]
+        activity_obj = make_activity(act["type"], self.fmt(act["name"]), act.get("url")) if act else None
+        await self.bot.change_presence(
+            status=STATUSES.get(self.cfg["status"], discord.Status.online),
+            activity=activity_obj,
+        )
 
-        before = level_info(p["xp"])[0]
-        p["xp"] += random.randint(*XP_RANGE)
-        after = level_info(p["xp"])[0]
-        if after > before:
-            try:
-                await message.channel.send(
-                    f"🎉 {message.author.mention} **Level {after}** ekata gihin!",
-                    allowed_mentions=discord.AllowedMentions(users=[message.author]),
-                    delete_after=15,
-                )
-            except discord.HTTPException:
-                pass
+    def fmt(self, text: str) -> str:
+        """fill placeholders"""
+        return (
+            text.replace("{servers}", str(len(self.bot.guilds)))
+            .replace("{users}", str(sum(g.member_count or 0 for g in self.bot.guilds)))
+            .replace("{ping}", f"{round(self.bot.latency * 1000)}ms")
+        )
 
-    # ----- logic -----
-    def auto_badges(self, member: discord.Member, p: dict) -> list[str]:
-        badges = []
-        lvl = level_info(p["xp"])[0]
-        if member.guild_permissions.administrator:
-            badges.append("👑 Admin")
-        if member.premium_since:
-            badges.append("🚀 Booster")
-        if lvl >= 25:
-            badges.append("💎 Level 25+")
-        elif lvl >= 10:
-            badges.append("⭐ Level 10+")
-        if p["rep"] >= 10:
-            badges.append("❤️ Respected")
-        if p["messages"] >= 1000:
-            badges.append("💬 Chatterbox")
-        if member.joined_at and (discord.utils.utcnow() - member.joined_at).days >= 365:
-            badges.append("🕰️ Veteran")
-        return badges
+    # ---- rotation ----------------------------------------------------------
+    def restart_rotation(self):
+        self.rotator.cancel()
+        rot = self.cfg["rotation"]
+        if rot["enabled"] and rot["items"]:
+            self._cycle = itertools.cycle(rot["items"])
+            self.rotator.change_interval(seconds=max(MIN_ROTATE_SECONDS, rot["interval"]))
+            self.rotator.start()
 
-    def rank_of(self, uid: int) -> int:
-        ordered = sorted(self.store.data.items(), key=lambda kv: kv[1].get("xp", 0), reverse=True)
-        for i, (k, _) in enumerate(ordered, 1):
-            if k == str(uid):
-                return i
-        return len(ordered)
+    @tasks.loop(seconds=120)
+    async def rotator(self):
+        if self._cycle:
+            await self.apply_presence(next(self._cycle))
 
-    def build_embed(self, member: discord.Member, viewer: discord.abc.User) -> discord.Embed:
-        p = self.store.get(member.id)
-        hide = p["private"] and viewer.id != member.id
+    @rotator.before_loop
+    async def _wait(self):
+        await self.bot.wait_until_ready()
 
-        desc = f"*{p['title']}*\n\n" if p["title"] else ""
-        desc += p["bio"] or "No bio set."
-        embed = discord.Embed(title=member.display_name, description=desc,
-                              color=to_color(p["color"]), timestamp=discord.utils.utcnow())
-        embed.set_thumbnail(url=member.display_avatar.url)
+    # ---- error handling ----------------------------------------------------
+    async def cog_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
+        if isinstance(error, app_commands.CheckFailure):
+            msg = "🔒 Only the bot owner can use this."
+        else:
+            msg = f"❌ Something went wrong: `{error}`"
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
 
-        status = STATUS.get(member.status, "⚫ Offline")
-        activity = next((a for a in member.activities if a.type != discord.ActivityType.custom), None)
-        embed.add_field(name="Status", value=status + (f"\n🎮 {activity.name}" if activity else ""), inline=True)
+    # ---- /botprofile show ---------------------------------------------------
+    @botprofile.command(name="show", description="Show the bot's current profile settings")
+    @app_commands.check(owner_only)
+    async def show(self, interaction: discord.Interaction):
+        user = self.bot.user
+        rot = self.cfg["rotation"]
+        embed = discord.Embed(title=f"🤖 {user.name}", colour=discord.Colour.blurple())
+        embed.set_thumbnail(url=user.display_avatar.url)
+        embed.add_field(name="Status", value=self.cfg["status"], inline=True)
+        embed.add_field(name="Activity", value=describe(self.cfg["activity"]), inline=True)
+        embed.add_field(
+            name="Rotation",
+            value=(
+                f"{'✅ on' if rot['enabled'] else '❌ off'} • every {rot['interval']}s • "
+                f"{len(rot['items'])} item(s)"
+            ),
+            inline=False,
+        )
+        embed.add_field(name="Servers", value=str(len(self.bot.guilds)), inline=True)
+        embed.add_field(name="Ping", value=f"{round(self.bot.latency * 1000)}ms", inline=True)
+        banner = getattr(user, "banner", None)
+        if banner:
+            embed.set_image(url=banner.url)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
-        lvl, cur, need = level_info(p["xp"])
-        embed.add_field(name=f"Level {lvl} • Rank #{self.rank_of(member.id)}",
-                        value=f"`{bar(cur, need)}` {cur}/{need} XP", inline=True)
-        embed.add_field(name="Stats", value=f"👍 **{p['rep']}** rep\n💬 **{p['messages']}** messages", inline=True)
+    # ---- /botprofile name ---------------------------------------------------
+    @botprofile.command(name="name", description="Change the bot's username")
+    @app_commands.describe(new_name="2-32 characters")
+    @app_commands.check(owner_only)
+    async def name(self, interaction: discord.Interaction, new_name: app_commands.Range[str, 2, 32]):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await self.bot.user.edit(username=new_name)
+        except discord.HTTPException as e:
+            return await interaction.followup.send(
+                f"❌ Discord refused it: `{e.text}`\n(Username can only be changed ~2 times per hour.)"
+            )
+        await interaction.followup.send(f"✅ Bot name is now **{new_name}**")
 
-        info = []
-        if p["age"] and not hide:
-            info.append(f"🎂 **Age:** {p['age']}")
-        if p["birthday"] and not hide:
-            info.append(f"🎁 **Birthday:** {p['birthday']}")
-        if p["location"]:
-            info.append(f"📍 **Location:** {p['location']}")
-        if p["hobby"]:
-            info.append(f"🎯 **Hobby:** {p['hobby']}")
-        if p["favorite_game"]:
-            info.append(f"🕹️ **Favorite Game:** {p['favorite_game']}")
-        if info:
-            embed.add_field(name="About", value="\n".join(info), inline=False)
+    # ---- /botprofile avatar -------------------------------------------------
+    @botprofile.command(name="avatar", description="Change the bot's avatar")
+    @app_commands.describe(image="Upload an image (png/jpg/gif)", url="…or a direct image link")
+    @app_commands.check(owner_only)
+    async def avatar(
+        self, interaction: discord.Interaction,
+        image: Optional[discord.Attachment] = None, url: Optional[str] = None,
+    ):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            data = await fetch_image(image, url)
+            await self.bot.user.edit(avatar=data)
+        except ValueError as e:
+            return await interaction.followup.send(f"❌ {e}")
+        except discord.HTTPException as e:
+            return await interaction.followup.send(f"❌ Discord refused it: `{e.text}`")
+        embed = discord.Embed(title="✅ Avatar updated", colour=discord.Colour.green())
+        embed.set_thumbnail(url=self.bot.user.display_avatar.url)
+        await interaction.followup.send(embed=embed)
 
-        links = []
-        for key, value in p["socials"].items():
-            if key == "website":
-                links.append(f"[Website]({value})")
-            elif key in SOCIAL_URLS:
-                name, url = SOCIAL_URLS[key]
-                links.append(f"[{name}]({url.format(value)})")
-        if links:
-            embed.add_field(name="Socials", value=" • ".join(links), inline=False)
+    # ---- /botprofile banner -------------------------------------------------
+    @botprofile.command(name="banner", description="Change the bot's profile banner")
+    @app_commands.describe(image="Upload an image (png/jpg/gif)", url="…or a direct image link")
+    @app_commands.check(owner_only)
+    async def banner(
+        self, interaction: discord.Interaction,
+        image: Optional[discord.Attachment] = None, url: Optional[str] = None,
+    ):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            data = await fetch_image(image, url)
+            await self.bot.user.edit(banner=data)
+        except ValueError as e:
+            return await interaction.followup.send(f"❌ {e}")
+        except TypeError:
+            return await interaction.followup.send(
+                "❌ Your discord.py version doesn't support banner editing.\n"
+                "Run `pip install -U discord.py`, or set it in the Developer Portal → Bot tab."
+            )
+        except discord.HTTPException as e:
+            return await interaction.followup.send(f"❌ Discord refused it: `{e.text}`")
+        await interaction.followup.send("✅ Banner updated!")
 
-        badges = self.auto_badges(member, p) + p["badges"]
-        if badges:
-            embed.add_field(name="Badges", value=" ".join(f"`{b}`" for b in badges), inline=False)
+    # ---- /botprofile status -------------------------------------------------
+    @botprofile.command(name="status", description="Set the bot's online status")
+    @app_commands.choices(
+        mode=[
+            app_commands.Choice(name="🟢 Online", value="online"),
+            app_commands.Choice(name="🌙 Idle", value="idle"),
+            app_commands.Choice(name="⛔ Do Not Disturb", value="dnd"),
+            app_commands.Choice(name="⚫ Invisible", value="invisible"),
+        ]
+    )
+    @app_commands.check(owner_only)
+    async def status(self, interaction: discord.Interaction, mode: app_commands.Choice[str]):
+        self.cfg["status"] = mode.value
+        save_config(self.cfg)
+        await self.apply_presence()
+        await interaction.response.send_message(f"✅ Status set to **{mode.name}**", ephemeral=True)
 
-        dates = f"Account: {discord.utils.format_dt(member.created_at, 'D')}"
-        if member.joined_at:
-            dates += f"\nJoined: {discord.utils.format_dt(member.joined_at, 'R')}"
-        embed.add_field(name="Dates", value=dates, inline=False)
-
-        if p["banner"]:
-            embed.set_image(url=p["banner"])
-        embed.set_footer(text=f"ID: {member.id}")
-        return embed
-
-    async def give_rep(self, interaction: discord.Interaction, target: discord.Member):
-        if target.id == interaction.user.id:
-            return await interaction.response.send_message("❌ Oyatama rep denna be.", ephemeral=True)
-        if target.bot:
-            return await interaction.response.send_message("❌ Bots lata rep denna be.", ephemeral=True)
-
-        giver = self.store.get(interaction.user.id)
-        remaining = REP_COOLDOWN - (time.time() - giver["last_rep"])
-        if remaining > 0:
-            return await interaction.response.send_message(
-                f"⏳ Aye rep denna **{fmt_time(remaining)}** kalin inna one.", ephemeral=True)
-
-        giver["last_rep"] = time.time()
-        self.store.get(target.id)["rep"] += 1
-        self.store.save()
-        await interaction.response.send_message(f"👍 {interaction.user.mention} gave **{target.display_name}** +1 rep!")
-
-    # ----- commands -----
-    profile = app_commands.Group(name="profile", description="Profile commands", guild_only=True)
-
-    @profile.command(name="view", description="Profile ekak balanna")
-    @app_commands.describe(member="Kawuruge profile eka (optional)")
-    async def view(self, interaction: discord.Interaction, member: Optional[discord.Member] = None):
-        member = member or interaction.user
+    # ---- /botprofile activity -----------------------------------------------
+    @botprofile.command(name="activity", description="Set the bot's activity text")
+    @app_commands.describe(
+        type="What kind of activity", text="Text. Placeholders: {servers} {users} {ping}",
+        stream_url="Only for 'streaming' (twitch/youtube link)",
+    )
+    @app_commands.choices(type=[app_commands.Choice(name=t.capitalize(), value=t) for t in ACTIVITY_TYPES])
+    @app_commands.check(owner_only)
+    async def activity(
+        self, interaction: discord.Interaction, type: app_commands.Choice[str],
+        text: app_commands.Range[str, 1, 128], stream_url: Optional[str] = None,
+    ):
+        if type.value == "streaming" and stream_url and not stream_url.startswith(("http://", "https://")):
+            return await interaction.response.send_message("❌ Stream URL must start with http(s)://", ephemeral=True)
+        self.cfg["activity"] = {"type": type.value, "name": text, "url": stream_url}
+        # a fixed activity replaces rotation
+        self.cfg["rotation"]["enabled"] = False
+        save_config(self.cfg)
+        self.restart_rotation()
+        await self.apply_presence()
         await interaction.response.send_message(
-            embed=self.build_embed(member, interaction.user),
-            view=ProfileView(self, member, interaction.user.id),
+            f"✅ Activity set: {describe(self.cfg['activity'])}", ephemeral=True
         )
 
-    @profile.command(name="edit", description="Profile editor panel eka open karanna")
-    async def edit(self, interaction: discord.Interaction):
+    # ---- rotation commands --------------------------------------------------
+    @botprofile.command(name="rotate_add", description="Add a status to the rotation list")
+    @app_commands.choices(type=[app_commands.Choice(name=t.capitalize(), value=t) for t in ACTIVITY_TYPES])
+    @app_commands.check(owner_only)
+    async def rotate_add(
+        self, interaction: discord.Interaction, type: app_commands.Choice[str],
+        text: app_commands.Range[str, 1, 128],
+    ):
+        items = self.cfg["rotation"]["items"]
+        if len(items) >= 15:
+            return await interaction.response.send_message("❌ Max 15 rotation items.", ephemeral=True)
+        items.append({"type": type.value, "name": text, "url": None})
+        save_config(self.cfg)
+        if self.cfg["rotation"]["enabled"]:
+            self.restart_rotation()
+        await interaction.response.send_message(f"✅ Added #{len(items)}: {describe(items[-1])}", ephemeral=True)
+
+    @botprofile.command(name="rotate_remove", description="Remove a rotation item by its number")
+    @app_commands.check(owner_only)
+    async def rotate_remove(self, interaction: discord.Interaction, number: int):
+        items = self.cfg["rotation"]["items"]
+        if not 1 <= number <= len(items):
+            return await interaction.response.send_message("❌ Invalid number. Use `/botprofile rotate_list`.", ephemeral=True)
+        removed = items.pop(number - 1)
+        save_config(self.cfg)
+        if self.cfg["rotation"]["enabled"]:
+            self.restart_rotation()
+        await interaction.response.send_message(f"🗑️ Removed: {describe(removed)}", ephemeral=True)
+
+    @botprofile.command(name="rotate_list", description="List rotation items")
+    @app_commands.check(owner_only)
+    async def rotate_list(self, interaction: discord.Interaction):
+        items = self.cfg["rotation"]["items"]
+        if not items:
+            return await interaction.response.send_message("Nothing here yet. Use `/botprofile rotate_add`.", ephemeral=True)
+        lines = [f"`{i}.` {describe(it)}" for i, it in enumerate(items, 1)]
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+    @botprofile.command(name="rotate_toggle", description="Turn status rotation on/off")
+    @app_commands.describe(enabled="On or off", interval=f"Seconds between changes (min {MIN_ROTATE_SECONDS})")
+    @app_commands.check(owner_only)
+    async def rotate_toggle(
+        self, interaction: discord.Interaction, enabled: bool,
+        interval: Optional[app_commands.Range[int, MIN_ROTATE_SECONDS, 3600]] = None,
+    ):
+        rot = self.cfg["rotation"]
+        if enabled and not rot["items"]:
+            return await interaction.response.send_message("❌ Add some items first with `/botprofile rotate_add`.", ephemeral=True)
+        rot["enabled"] = enabled
+        if interval:
+            rot["interval"] = interval
+        save_config(self.cfg)
+        self.restart_rotation()
+        if not enabled:
+            await self.apply_presence()
         await interaction.response.send_message(
-            "**Profile Editor** - mokakda edit karanna one?",
-            view=EditView(self, interaction.user.id), ephemeral=True,
+            f"✅ Rotation {'enabled' if enabled else 'disabled'}"
+            + (f" (every {rot['interval']}s)" if enabled else ""),
+            ephemeral=True,
         )
 
-    @profile.command(name="rep", description="Kenekta +1 rep denna")
-    async def rep(self, interaction: discord.Interaction, member: discord.Member):
-        await self.give_rep(interaction, member)
-
-    @profile.command(name="leaderboard", description="Top 10 leaderboard")
-    @app_commands.choices(sort=[
-        app_commands.Choice(name="XP / Level", value="xp"),
-        app_commands.Choice(name="Reputation", value="rep"),
-        app_commands.Choice(name="Messages", value="messages"),
-    ])
-    async def leaderboard(self, interaction: discord.Interaction, sort: Optional[app_commands.Choice[str]] = None):
-        key = sort.value if sort else "xp"
-        ordered = sorted(self.store.data.items(), key=lambda kv: kv[1].get(key, 0), reverse=True)
-
-        medals = ["🥇", "🥈", "🥉"]
-        lines = []
-        for uid, p in ordered:
-            member = interaction.guild.get_member(int(uid))
-            if not member or p.get(key, 0) <= 0:
-                continue
-            prefix = medals[len(lines)] if len(lines) < 3 else f"`#{len(lines) + 1}`"
-            value = f"Level {level_info(p['xp'])[0]} ({p['xp']} XP)" if key == "xp" else p[key]
-            lines.append(f"{prefix} **{member.display_name}** - {value}")
-            if len(lines) == 10:
-                break
-
-        embed = discord.Embed(
-            title=f"🏆 Leaderboard - {key.upper()}",
-            description="\n".join(lines) or "Thama data na.",
-            color=discord.Color.gold(),
-        )
-        await interaction.response.send_message(embed=embed)
-
-    # ----- admin: badges -----
-    @profile.command(name="badge-give", description="[Admin] Custom badge ekak denna")
-    @app_commands.describe(member="Kawuruta da", badge="Badge eka (e.g. 🏆 Event Winner)")
-    async def badge_give(self, interaction: discord.Interaction, member: discord.Member,
-                         badge: app_commands.Range[str, 1, 30]):
-        if not interaction.user.guild_permissions.manage_guild:
-            return await interaction.response.send_message("❌ Manage Server permission one.", ephemeral=True)
-        p = self.store.get(member.id)
-        if badge in p["badges"] or len(p["badges"]) >= 10:
-            return await interaction.response.send_message("❌ Already thiyenawa, nattam badges 10 yanna ek.", ephemeral=True)
-        p["badges"].append(badge)
-        self.store.save()
-        await interaction.response.send_message(f"✅ {member.mention} ta `{badge}` badge eka dunna.")
-
-    @profile.command(name="badge-remove", description="[Admin] Badge ekak ain karanna")
-    async def badge_remove(self, interaction: discord.Interaction, member: discord.Member,
-                           badge: app_commands.Range[str, 1, 30]):
-        if not interaction.user.guild_permissions.manage_guild:
-            return await interaction.response.send_message("❌ Manage Server permission one.", ephemeral=True)
-        p = self.store.get(member.id)
-        if badge not in p["badges"]:
-            return await interaction.response.send_message("❌ Ehema badge ekak na.", ephemeral=True)
-        p["badges"].remove(badge)
-        self.store.save()
-        await interaction.response.send_message(f"🗑️ {member.mention} ge `{badge}` badge eka ain kala.")
+    # ---- /botprofile reset ---------------------------------------------------
+    @botprofile.command(name="reset", description="Clear activity and rotation")
+    @app_commands.check(owner_only)
+    async def reset(self, interaction: discord.Interaction):
+        self.cfg["activity"] = None
+        self.cfg["rotation"] = {"enabled": False, "interval": 120, "items": []}
+        save_config(self.cfg)
+        self.restart_rotation()
+        await self.apply_presence()
+        await interaction.response.send_message("♻️ Activity and rotation cleared.", ephemeral=True)
 
 
 async def setup(bot: commands.Bot):
-    await bot.add_cog(Profile(bot))
+    await bot.add_cog(BotProfile(bot))
