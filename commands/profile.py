@@ -74,13 +74,29 @@ class BotProfile(commands.Cog):
         self.status = load_status()
         self._applied = False
 
-    # ---- restore status on startup ----------------------------------------
+    # ---- shared helpers (used by the Profile cog too) ----------------------
+    def get_status(self) -> discord.Status:
+        return STATUSES.get(self.status, discord.Status.online)
+
+    async def apply_presence(self, reason: str = "status-change"):
+        """Re-apply status AND the rotating activity together, so neither wipes the other."""
+        profile = self.bot.get_cog("Profile")
+        if profile:
+            await profile.update_presence(reason)
+        else:
+            await self.bot.change_presence(
+                status=self.get_status(),
+                activity=self.bot.activity,
+            )
+
+    # ---- restore status on startup (only if Profile cog isn't loaded) ------
     @commands.Cog.listener()
     async def on_ready(self):
         if self._applied:
             return
         self._applied = True
-        await self.bot.change_presence(status=STATUSES.get(self.status, discord.Status.online))
+        if not self.bot.get_cog("Profile"):
+            await self.apply_presence("startup")
 
     # ---- error handling ----------------------------------------------------
     async def cog_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
@@ -107,6 +123,8 @@ class BotProfile(commands.Cog):
             await self.bot.user.edit(avatar=data)
         except ValueError as e:
             return await interaction.followup.send(f"❌ {e}")
+        except aiohttp.ClientError:
+            return await interaction.followup.send("❌ Couldn't download that link.")
         except discord.HTTPException as e:
             return await interaction.followup.send(f"❌ Discord refused it: `{e.text}`")
         embed = discord.Embed(title="✅ Avatar updated", colour=discord.Colour.green())
@@ -127,6 +145,8 @@ class BotProfile(commands.Cog):
             await self.bot.user.edit(banner=data)
         except ValueError as e:
             return await interaction.followup.send(f"❌ {e}")
+        except aiohttp.ClientError:
+            return await interaction.followup.send("❌ Couldn't download that link.")
         except TypeError:
             return await interaction.followup.send(
                 "❌ Your discord.py version doesn't support banner editing.\n"
@@ -148,10 +168,11 @@ class BotProfile(commands.Cog):
     )
     @app_commands.check(owner_only)
     async def status_cmd(self, interaction: discord.Interaction, mode: app_commands.Choice[str]):
+        await interaction.response.defer(ephemeral=True)
         self.status = mode.value
         save_status(self.status)
-        await self.bot.change_presence(status=STATUSES[self.status])
-        await interaction.response.send_message(f"✅ Status set to **{mode.name}**", ephemeral=True)
+        await self.apply_presence("status-change")
+        await interaction.followup.send(f"✅ Status set to **{mode.name}**")
 
 
 async def setup(bot: commands.Bot):
