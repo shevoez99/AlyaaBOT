@@ -178,7 +178,7 @@ class Profile(commands.Cog):
 
     async def update_bio(self):
         try:
-            bio_text = "\n".join(
+            bio_text = "\n\n".join(
                 [
                     "```𝗧𝗵𝗲 𝗢𝗳𝗳𝗶𝗰𝗶𝗮𝗹 𝗢𝗻𝗹𝗶𝗻𝗲.𝗹𝗸 𝗗𝗶𝘀𝗰𝗼𝗿𝗱 𝗕𝗢𝗧```",
                     get_current_phrase(),
